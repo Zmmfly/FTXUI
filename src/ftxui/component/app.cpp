@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>  // for operator-, milliseconds, operator>=, duration, common_type<>::type, time_point
 #include <csignal>  // for signal, SIGTSTP, SIGABRT, SIGWINCH, raise, SIGFPE, SIGILL, SIGINT, SIGSEGV, SIGTERM, __sighandler_t, size_t
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>  // for fileno, stdin
 #include <cstdlib>  // for getenv
@@ -133,6 +134,17 @@ void ftxui_on_resize(int columns, int rows) {
 }
 #endif
 
+// This state has no public constructor or exposed identity. Every field is
+// protected by the owning Internal's terminal_flush_mutex_. Handles keep only
+// inert state alive, never the App, Loop, component or terminal installation.
+struct App::TerminalFlushState {
+  explicit TerminalFlushState(App* screen) : screen_(screen) {}
+  App* const screen_;
+  bool flushed_ = false;
+  bool receipt_taken_ = false;
+  bool consumed_ = false;
+};
+
 struct App::Internal {
   App* public_;
 
@@ -176,6 +188,46 @@ struct App::Internal {
   int gnu_screen_render_origin_x_ = 0;
 
   bool frame_valid_ = false;
+
+  // A retained physical frame may have one unconsumed flush source. Cached
+  // Draw skips keep that same frame; every actual new Render revokes it.
+  std::mutex terminal_flush_mutex_;
+  std::shared_ptr<TerminalFlushState> terminal_flush_frame_;
+  // Points only into the current Draw stack while its component Render runs.
+  // A nested Draw must never substitute its later candidate for that stack.
+  std::shared_ptr<TerminalFlushState>* terminal_flush_capture_target_ = nullptr;
+  std::thread::id terminal_flush_thread_;
+  // Covers the COMPLETE non-cached Draw, including public DOM virtuals,
+  // native streambuf callbacks and on_draw. Nested output taints the entire
+  // active family: no inner source may escape before its outer output ends.
+  std::size_t terminal_flush_draw_depth_ = 0U;
+  bool terminal_flush_draw_tainted_ = false;
+  void InvalidateTerminalFlush() noexcept;
+  void BeginTerminalFlushDraw() noexcept;
+  void EndTerminalFlushDraw(
+      const std::shared_ptr<TerminalFlushState>& frame, bool succeeded) noexcept;
+
+  class TerminalFlushDrawScope final {
+   public:
+    explicit TerminalFlushDrawScope(Internal& owner) noexcept : owner_(owner) {
+      owner_.BeginTerminalFlushDraw();
+    }
+    ~TerminalFlushDrawScope() {
+      owner_.EndTerminalFlushDraw(frame_, succeeded_);
+    }
+    void Complete(const std::shared_ptr<TerminalFlushState>& frame,
+                  bool succeeded) noexcept {
+      frame_ = frame;
+      succeeded_ = succeeded;
+    }
+    TerminalFlushDrawScope(const TerminalFlushDrawScope&) = delete;
+    TerminalFlushDrawScope& operator=(const TerminalFlushDrawScope&) = delete;
+
+   private:
+    Internal& owner_;
+    std::shared_ptr<TerminalFlushState> frame_;
+    bool succeeded_ = false;
+  };
 
   bool force_handle_ctrl_c_ = true;
   bool force_handle_ctrl_z_ = true;
@@ -345,7 +397,7 @@ struct App::Internal {
   std::string ResetCursorPosition();
   void RequestCursorPosition(bool force = false);
   void TerminalSend(std::string_view);
-  void TerminalFlush();
+  bool TerminalFlush();
   void FlushMouseTrackingDisableAndDrainInput();
   void InstallPipedInputHandling();
   void InstallTerminalInfo();
@@ -857,11 +909,55 @@ App::Internal::Internal(App* app,
   main_loop_receiver = event_buffer.CreateReceiver();
 }
 
+void App::Internal::InvalidateTerminalFlush() noexcept {
+  std::scoped_lock lock(terminal_flush_mutex_);
+  terminal_flush_capture_target_ = nullptr;
+  terminal_flush_frame_.reset();
+  if (terminal_flush_draw_depth_ != 0U) terminal_flush_draw_tainted_ = true;
+}
+
+void App::Internal::BeginTerminalFlushDraw() noexcept {
+  std::scoped_lock lock(terminal_flush_mutex_);
+  if (terminal_flush_draw_depth_ == 0U) terminal_flush_draw_tainted_ = false;
+  else terminal_flush_draw_tainted_ = true;
+  ++terminal_flush_draw_depth_;
+  terminal_flush_capture_target_ = nullptr;
+  terminal_flush_frame_.reset();
+}
+
+void App::Internal::EndTerminalFlushDraw(
+    const std::shared_ptr<TerminalFlushState>& frame, bool succeeded) noexcept {
+  std::scoped_lock lock(terminal_flush_mutex_);
+  // Seal only when the OUTERMOST full Draw has successfully finished. A DOM,
+  // streambuf or advisory callback may have run another Loop/Draw after the
+  // component Render window closed; neither its inner source nor this outer
+  // source can then claim to be an unambiguous current physical frame.
+  if (terminal_flush_draw_depth_ == 1U && !terminal_flush_draw_tainted_ &&
+      frame && frame == terminal_flush_frame_ && succeeded && installed_ &&
+      !quit_ && frame->screen_ == public_) {
+    frame->flushed_ = true;
+  } else {
+    terminal_flush_frame_.reset();
+  }
+  if (terminal_flush_draw_tainted_) {
+    // Reentrant native output can also invalidate retained presenter rows.
+    // Recovery is event-driven through the next ordinary Draw, not a new
+    // callback/task pump, and can request its own real native flush again.
+    frame_valid_ = false;
+    physical_framebuffer_valid_ = false;
+  }
+  terminal_flush_capture_target_ = nullptr;
+  --terminal_flush_draw_depth_;
+  if (terminal_flush_draw_depth_ == 0U) terminal_flush_draw_tainted_ = false;
+}
+
 void App::Internal::ExitNow() {
   quit_ = true;
+  InvalidateTerminalFlush();
 }
 
 void App::Internal::Install() {
+  InvalidateTerminalFlush();
   frame_valid_ = false;
   // Entering a new terminal-mode lifetime invalidates what the retained
   // presenter believes is physically visible. This also covers
@@ -1076,6 +1172,7 @@ void App::Internal::Install() {
 
 void App::Internal::Uninstall() {
   installed_ = false;
+  InvalidateTerminalFlush();
 
   // During shutdown, wait for all of the replies.
   if (is_stdin_a_tty_ && is_stdout_a_tty_) {
@@ -1545,6 +1642,7 @@ void App::Internal::Draw(Component component) {
     }
     return;
   }
+  TerminalFlushDrawScope terminal_flush_draw(*this);
   const auto draw_started =
       observe_draw ? std::chrono::steady_clock::now()
                    : std::chrono::steady_clock::time_point{};
@@ -1558,7 +1656,35 @@ void App::Internal::Draw(Component component) {
                 std::chrono::steady_clock::now() - draw_started),
             true);
       };
-  auto document = component->Render();
+  // Capture is open only around this exact component Render. No performance
+  // callback, posted task, later snapshot, or DOM-only render can manufacture
+  // a request for it. Exceptions leave a pending state unsealed.
+  std::shared_ptr<TerminalFlushState> flush_frame;
+  {
+    std::scoped_lock lock(terminal_flush_mutex_);
+    terminal_flush_frame_.reset();
+    terminal_flush_thread_ = std::this_thread::get_id();
+    terminal_flush_capture_target_ = &flush_frame;
+  }
+  Element document;
+  try {
+    document = component->Render();
+  } catch (...) {
+    InvalidateTerminalFlush();
+    throw;
+  }
+  {
+    std::scoped_lock lock(terminal_flush_mutex_);
+    if (terminal_flush_capture_target_ != &flush_frame) {
+      // Reentrant drawing/terminal restoration invalidated this Render's
+      // capture. Its later output must not leave the nested frame's proof
+      // current either. The next ordinary Render can request a fresh source.
+      terminal_flush_frame_.reset();
+    }
+    terminal_flush_capture_target_ = nullptr;
+  }
+  const bool force_terminal_flush = static_cast<bool>(flush_frame);
+  bool terminal_flush_succeeded = false;
   int dimx = 0;
   int dimy = 0;
   auto terminal = Terminal::Size();
@@ -1678,13 +1804,15 @@ void App::Internal::Draw(Component component) {
         public_->cursor_.x == previous_frame_cursor_x_ &&
         public_->cursor_.y == previous_frame_cursor_y_ &&
         public_->cursor_.shape == previous_frame_cursor_shape_;
-    if (!frame_unchanged || !cursor_unchanged) {
+    if (!frame_unchanged || !cursor_unchanged || force_terminal_flush) {
       // Screen and tmux do not reliably implement synchronized output. A
       // full redraw for every mouse or animation event therefore becomes
       // visible line-by-line (and consumes an entire PTY frame). Retain normal
       // differential updates, using absolute full-row recovery only when a
       // multiplexer framebuffer is invalidated or its window changes size.
-      auto present_mode = detail::FullscreenPresentMode::Differential;
+      auto present_mode = force_terminal_flush
+                              ? detail::FullscreenPresentMode::FullRepaint
+                              : detail::FullscreenPresentMode::Differential;
       if (!physical_framebuffer_valid_ || resized) {
         present_mode = IsTerminalMultiplexerSession()
                            ? detail::FullscreenPresentMode::FullRepaint
@@ -1702,8 +1830,8 @@ void App::Internal::Draw(Component component) {
           gnu_screen_margin_guard,
           gnu_screen_left_pad);
       TerminalSend(output);
-      TerminalFlush();
-      physical_framebuffer_valid_ = true;
+      terminal_flush_succeeded = TerminalFlush();
+      physical_framebuffer_valid_ = terminal_flush_succeeded;
     }
 
     previous_frame_lines_ = std::move(current_frame_lines);
@@ -1726,6 +1854,7 @@ void App::Internal::Draw(Component component) {
     frame_valid_ = true;
     frame_count_++;
     notify_rendered_draw();
+    terminal_flush_draw.Complete(flush_frame, terminal_flush_succeeded);
     return;
   }
 
@@ -1757,12 +1886,13 @@ void App::Internal::Draw(Component component) {
 
   public_->ToString(output_buffer);
   TerminalSend(set_cursor_position_);
-  TerminalFlush();
+  terminal_flush_succeeded = TerminalFlush();
 
   public_->Clear();
   frame_valid_ = true;
   frame_count_++;
   notify_rendered_draw();
+  terminal_flush_draw.Complete(flush_frame, terminal_flush_succeeded);
 }
 
 std::string App::Internal::ResetCursorPosition() {
@@ -1779,11 +1909,16 @@ void App::Internal::TerminalSend(std::string_view s) {
   output_buffer += s;
 }
 
-void App::Internal::TerminalFlush() {
+bool App::Internal::TerminalFlush() {
   // Emscripten doesn't implement flush. We interpret zero as flush.
   output_buffer += '\0';
+  // Keep the native write AND flush, even when no receipt was requested.
+  // Stream state is checked only after those actual operations; it never
+  // stands in for an omitted write/flush or for a terminal-emulator ACK.
   std::cout << output_buffer << std::flush;
+  const bool succeeded = std::cout.good();
   output_buffer.clear();
+  return succeeded;
 }
 
 void App::Internal::FlushMouseTrackingDisableAndDrainInput() {
@@ -2229,6 +2364,7 @@ App::App(std::unique_ptr<Internal> internal, int dimx, int dimy)
 App::App(App&& other) noexcept : Screen(std::move(other)) {
   internal_ = std::move(other.internal_);
   if (internal_) {
+    internal_->InvalidateTerminalFlush();
     internal_->public_ = this;
   }
 }
@@ -2237,6 +2373,7 @@ App& App::operator=(App&& other) noexcept {
   Screen::operator=(std::move(other));
   internal_ = std::move(other.internal_);
   if (internal_) {
+    internal_->InvalidateTerminalFlush();
     internal_->public_ = this;
   }
   return *this;
@@ -2317,6 +2454,62 @@ void App::Exit() {
 
 Closure App::ExitLoopClosure() {
   return [this] { Exit(); };
+}
+
+App::TerminalFlushRequest::TerminalFlushRequest(
+    std::shared_ptr<TerminalFlushState> state) noexcept
+    : state_(std::move(state)) {}
+
+App::TerminalFlushReceipt::TerminalFlushReceipt(
+    std::shared_ptr<TerminalFlushState> state) noexcept
+    : state_(std::move(state)) {}
+
+std::optional<App::TerminalFlushRequest>
+App::RequestTerminalFlushForCurrentDraw() {
+  if (!internal_) return std::nullopt;
+  std::scoped_lock lock(internal_->terminal_flush_mutex_);
+  if (!internal_->terminal_flush_capture_target_ ||
+      internal_->terminal_flush_thread_ != std::this_thread::get_id() ||
+      internal_->terminal_flush_frame_ || !internal_->installed_ ||
+      internal_->quit_) {
+    return std::nullopt;
+  }
+  auto frame = std::make_shared<TerminalFlushState>(this);
+  *internal_->terminal_flush_capture_target_ = frame;
+  internal_->terminal_flush_frame_ = frame;
+  return TerminalFlushRequest(std::move(frame));
+}
+
+std::optional<App::TerminalFlushReceipt> App::TakeTerminalFlushReceipt(
+    TerminalFlushRequest&& request) noexcept {
+  if (!internal_) return std::nullopt;
+  std::scoped_lock lock(internal_->terminal_flush_mutex_);
+  const auto& frame = request.state_;
+  if (!frame || frame != internal_->terminal_flush_frame_ ||
+      frame->screen_ != this || !frame->flushed_ || frame->receipt_taken_ ||
+      !internal_->installed_ || internal_->quit_ ||
+      internal_->terminal_flush_draw_depth_ != 0U ||
+      internal_->terminal_flush_thread_ != std::this_thread::get_id()) {
+    return std::nullopt;
+  }
+  frame->receipt_taken_ = true;
+  return TerminalFlushReceipt(std::move(request.state_));
+}
+
+bool App::ConsumeTerminalFlushReceipt(
+    TerminalFlushReceipt&& receipt) noexcept {
+  auto frame = std::move(receipt.state_);
+  if (!internal_) return false;
+  std::scoped_lock lock(internal_->terminal_flush_mutex_);
+  if (!frame || frame != internal_->terminal_flush_frame_ ||
+      frame->screen_ != this || !frame->flushed_ || !frame->receipt_taken_ ||
+      frame->consumed_ || !internal_->installed_ || internal_->quit_ ||
+      internal_->terminal_flush_draw_depth_ != 0U ||
+      internal_->terminal_flush_thread_ != std::this_thread::get_id()) {
+    return false;
+  }
+  frame->consumed_ = true;
+  return true;
 }
 
 void App::SetPerformanceObserver(

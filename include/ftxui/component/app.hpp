@@ -8,6 +8,7 @@
 #include <chrono>      // for steady_clock, time_point
 #include <functional>  // for function
 #include <memory>      // for shared_ptr, unique_ptr
+#include <optional>    // for optional
 #include <string>      // for string, basic_string, allocator
 #include <vector>      // for vector
 
@@ -49,7 +50,41 @@ struct ScreenInteractivePerformanceObserver {
 ///
 /// @ingroup component
 class FTXUI_EXPORT(COMPONENT) App : public Screen {
+ private:
+  struct TerminalFlushState;
+
  public:
+  // Pending proof of one exact Render, not an acknowledgement of output.
+  // Only App can construct either type. They deliberately expose no frame
+  // number, epoch, completion bool or transferable screen identity.
+  class FTXUI_EXPORT(COMPONENT) TerminalFlushRequest final {
+   public:
+    TerminalFlushRequest(TerminalFlushRequest&&) noexcept = default;
+    TerminalFlushRequest& operator=(TerminalFlushRequest&&) noexcept = default;
+    TerminalFlushRequest(const TerminalFlushRequest&) = delete;
+    TerminalFlushRequest& operator=(const TerminalFlushRequest&) = delete;
+
+   private:
+    explicit TerminalFlushRequest(
+        std::shared_ptr<TerminalFlushState> state) noexcept;
+    std::shared_ptr<TerminalFlushState> state_;
+    friend class App;
+  };
+
+  class FTXUI_EXPORT(COMPONENT) TerminalFlushReceipt final {
+   public:
+    TerminalFlushReceipt(TerminalFlushReceipt&&) noexcept = default;
+    TerminalFlushReceipt& operator=(TerminalFlushReceipt&&) noexcept = default;
+    TerminalFlushReceipt(const TerminalFlushReceipt&) = delete;
+    TerminalFlushReceipt& operator=(const TerminalFlushReceipt&) = delete;
+
+   private:
+    explicit TerminalFlushReceipt(
+        std::shared_ptr<TerminalFlushState> state) noexcept;
+    std::shared_ptr<TerminalFlushState> state_;
+    friend class App;
+  };
+
   // Constructors:
 
   /// @brief Create an App with a fixed size.
@@ -171,6 +206,30 @@ class FTXUI_EXPORT(COMPONENT) App : public Screen {
   /// Callback invocation never holds the observer mutex.
   void SetPerformanceObserver(
       ScreenInteractivePerformanceObserver observer);
+
+  /// Request native presentation of the exact Draw currently calling
+  /// component->Render(), including an unchanged/clipped fullscreen frame.
+  /// Loop-thread only; outside that dynamic scope, or after its first request,
+  /// returns nullopt. This pending handle grants no output acknowledgement.
+  std::optional<TerminalFlushRequest> RequestTerminalFlushForCurrentDraw();
+
+  /// Issue a receipt only after the complete non-cached Draw has returned
+  /// with successful native output and flush. Reentrant Draws from component,
+  /// DOM, native-output or advisory callbacks revoke the entire active Draw
+  /// family's sources; the next ordinary Draw can request a fresh source.
+  /// A failed/pending/foreign/stale request grants nothing and is left intact;
+  /// success empties it and can occur only once. A later non-cached Render,
+  /// terminal uninstall, stop, move or destruction
+  /// revokes the source. Cached Draw skips issue no new request or receipt;
+  /// they preserve the existing physical frame's unconsumed source.
+  std::optional<TerminalFlushReceipt> TakeTerminalFlushReceipt(
+      TerminalFlushRequest&& request) noexcept;
+
+  /// Validate and consume a receipt on this same Screen/Loop thread while its
+  /// exact frame is still current and no non-cached Draw is active. Always
+  /// empties the supplied receipt.
+  /// No standalone bool/epoch or receipt from another Screen can substitute.
+  bool ConsumeTerminalFlushReceipt(TerminalFlushReceipt&& receipt) noexcept;
 
   /// @brief Add a task to the main loop.
   /// It will be executed later, after every other scheduled tasks.
