@@ -401,6 +401,8 @@ struct App::Internal {
   void FlushMouseTrackingDisableAndDrainInput();
   void InstallPipedInputHandling();
   void InstallTerminalInfo();
+  void ApplyTerminalInfo(bool gnu_screen_session);
+  bool defer_terminal_info_ = false;
   void Signal(int signal);
   size_t FetchTerminalEvents(
       size_t maximum_input_units = std::numeric_limits<size_t>::max());
@@ -1425,20 +1427,21 @@ void App::Internal::HandleTask(Component component, Task& task) {
         return;
       }
 
-      if (arg.IsTerminalCapabilities()) {
-        terminal_capabilities_ = arg.TerminalCapabilities();
-        return;
-      }
-
-      if (arg.IsTerminalNameVersion()) {
-        terminal_name_ = arg.TerminalName();
-        terminal_version_ = arg.TerminalVersion();
-        return;
-      }
-
-      if (arg.IsTerminalEmulator()) {
-        terminal_emulator_name_ = arg.TerminalEmulatorName();
-        terminal_emulator_version_ = arg.TerminalEmulatorVersion();
+      if (arg.IsTerminalCapabilities() || arg.IsTerminalNameVersion() ||
+          arg.IsTerminalEmulator()) {
+        if (arg.IsTerminalCapabilities()) {
+          terminal_capabilities_ = arg.TerminalCapabilities();
+        } else if (arg.IsTerminalNameVersion()) {
+          terminal_name_ = arg.TerminalName();
+          terminal_version_ = arg.TerminalVersion();
+        } else {
+          terminal_emulator_name_ = arg.TerminalEmulatorName();
+          terminal_emulator_version_ = arg.TerminalEmulatorVersion();
+        }
+        if (defer_terminal_info_) {
+          ApplyTerminalInfo(false);
+          frame_valid_ = false;
+        }
         return;
       }
 
@@ -2050,8 +2053,13 @@ void App::Internal::InstallTerminalInfo() {
     TerminalFlush();
   }
 
-  // Wait for the cursor shape reply using the setup head.
-  if (is_stdin_a_tty_ && is_stdout_a_tty_) {
+  // A fullscreen alternate screen has a known origin. Its normal input loop
+  // can consume DA, XTVERSION and cursor-shape replies after the first draw.
+  // GNU Screen needs both width probes before choosing the first layout.
+  defer_terminal_info_ = dimension_ == AppDimension::Fullscreen &&
+                         use_alternative_screen_ && !gnu_screen_session &&
+                         is_stdin_a_tty_ && is_stdout_a_tty_;
+  if (!defer_terminal_info_ && is_stdin_a_tty_ && is_stdout_a_tty_) {
     // A receiver scoped to the setup: keeping one alive after setup would pin
     // every subsequent event in the buffer, growing it for the whole app
     // lifetime.
@@ -2120,6 +2128,10 @@ void App::Internal::InstallTerminalInfo() {
     }
   }
 
+  ApplyTerminalInfo(gnu_screen_session);
+}
+
+void App::Internal::ApplyTerminalInfo(bool gnu_screen_session) {
   // Set quirks and color support based on terminal identification.
   Terminal::Quirks quirks = Terminal::GetQuirks();
 

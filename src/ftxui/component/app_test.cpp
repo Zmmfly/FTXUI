@@ -9,6 +9,7 @@
 #include <tuple>                      // for _Swallow_assign, ignore
 
 #include "ftxui/component/app.hpp"
+#include "ftxui/screen/terminal.hpp"
 #include "ftxui/component/component.hpp"  // for Renderer
 #include "ftxui/component/loop.hpp"
 #include "ftxui/dom/elements.hpp"  // for text, Element
@@ -19,6 +20,14 @@
 #include <array>
 #include <cstdio>
 #include <string>
+#endif
+
+#if defined(__linux__)
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <cerrno>
+#include <cstdlib>
 #endif
 
 namespace ftxui {
@@ -62,6 +71,138 @@ class StdCapture {
   std::string* const captured_;
 };
 
+#endif
+
+#if defined(__linux__)
+// Exercise raw tty installation and the actual terminal input parser.
+class TerminalProbePty {
+ public:
+  TerminalProbePty() = default;
+  ~TerminalProbePty() {
+    if (child_ > 0) {
+      kill(child_, SIGKILL);
+      waitpid(child_, nullptr, 0);
+    }
+    if (master_ >= 0) close(master_);
+  }
+
+  bool Start() {
+    master_ = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master_ < 0 || grantpt(master_) || unlockpt(master_)) return false;
+    const char* slave_name = ptsname(master_);
+    if (!slave_name) return false;
+    child_ = fork();
+    if (child_ != 0) return child_ > 0;
+    if (setsid() == -1) _exit(1);
+    const int slave = open(slave_name, O_RDWR);
+    if (slave < 0) _exit(1);
+    winsize size{};
+    size.ws_row = 5;
+    size.ws_col = 60;
+    if (ioctl(slave, TIOCSWINSZ, &size) != 0) _exit(1);
+    for (int fd = 0; fd < 3; ++fd) {
+      if (dup2(slave, fd) < 0) _exit(1);
+    }
+    close(slave);
+    close(master_);
+    setenv("TERM", "vt100", 1);
+    for (const char* name : {"STY", "TMUX", "COLORTERM", "TERM_PROGRAM",
+                             "WT_SESSION", "NO_COLOR"}) {
+      unsetenv(name);
+    }
+    auto screen = App::Fullscreen();
+    std::string typed;
+    auto component = Renderer([&] {
+      const auto color = Terminal::GetQuirks().ColorSupport();
+      return text(std::string(color == Terminal::TrueColor ? "RGB:" : "LOW:") +
+                  typed + "!");
+    }) | CatchEvent([&](Event event) {
+      if (event == Event::Return) {
+        screen.Exit();
+      } else {
+        typed += event.input();
+      }
+      return true;
+    });
+    screen.Loop(component);
+    _exit(typed == "xy" ? 0 : 2);
+  }
+
+  bool WaitFor(const std::string& marker, std::chrono::milliseconds timeout) {
+    const auto end = std::chrono::steady_clock::now() + timeout;
+    while (output_.find(marker) == std::string::npos) {
+      const auto remaining = end - std::chrono::steady_clock::now();
+      if (remaining <= decltype(remaining)::zero()) return false;
+      pollfd fd{master_, POLLIN, 0};
+      const auto wait = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+      const int ready = poll(&fd, 1, static_cast<int>(wait.count()));
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready <= 0) return false;
+      char bytes[4096];
+      const auto count = read(master_, bytes, sizeof(bytes));
+      if (count < 0 && errno == EINTR) continue;
+      if (count <= 0) return false;
+      output_.append(bytes, static_cast<size_t>(count));
+    }
+    return true;
+  }
+
+  bool Send(const std::string& bytes) const {
+    return write(master_, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size());
+  }
+
+  bool Finish() {
+    if (!Send("\r")) return false;
+    int status = 0;
+    for (int attempt = 0; attempt < 200; ++attempt) {
+      if (waitpid(child_, &status, WNOHANG) == child_) {
+        child_ = -1;
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+  }
+
+ private:
+  int master_ = -1;
+  pid_t child_ = -1;
+  std::string output_;
+};
+
+TEST(App, FullscreenAcceptsInputBeforeTerminalRepliesAndRedrawsOnIdentification) {
+  using namespace std::chrono_literals;
+  const std::string replies =
+      "\x1bP1$r1 q\x1b\\"  // cursor shape
+      "\x1b[?62;22c"       // primary device attributes
+      "\x1b[>41;360;0c"    // secondary device attributes
+      "\x1bP>|kitty(0.39.1)\x1b\\";
+  for (const bool immediate : {false, true}) {
+    SCOPED_TRACE(immediate);
+    TerminalProbePty terminal;
+    ASSERT_TRUE(terminal.Start());
+    ASSERT_TRUE(terminal.WaitFor("\x1b[c", 3s));
+    ASSERT_TRUE(terminal.Send(immediate ? "x" + replies : "x"));
+    if (!immediate) {
+      ASSERT_TRUE(terminal.WaitFor("LOW:x!", 400ms));
+      ASSERT_TRUE(terminal.Send(replies));
+    }
+    ASSERT_TRUE(terminal.WaitFor("RGB:x!", 2s));
+    ASSERT_TRUE(terminal.Send("y"));
+    ASSERT_TRUE(terminal.WaitFor("RGB:xy!", 2s));
+    ASSERT_TRUE(terminal.Finish());
+  }
+}
+
+TEST(App, FullscreenAcceptsInputWhenTerminalNeverReplies) {
+  using namespace std::chrono_literals;
+  TerminalProbePty terminal;
+  ASSERT_TRUE(terminal.Start());
+  ASSERT_TRUE(terminal.WaitFor("\x1b[c", 3s));
+  ASSERT_TRUE(terminal.Send("xy"));
+  ASSERT_TRUE(terminal.WaitFor("LOW:xy!", 400ms));
+  ASSERT_TRUE(terminal.Finish());
+}
 #endif
 
 static bool g_test_signal_called = false;
